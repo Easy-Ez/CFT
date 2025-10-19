@@ -1,8 +1,11 @@
-
 package cc.wecando.cft.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import cc.wecando.cft.data.db.entity.TestResultEntity
+import cc.wecando.cft.data.db.entity.TestRunEntity
+import cc.wecando.cft.data.repository.HistoryRepository
 import cc.wecando.cft.model.TestResult
 import cc.wecando.cft.model.TestScale
 import cc.wecando.cft.model.TestStatus
@@ -10,12 +13,16 @@ import cc.wecando.cft.network.SpeedTestRepository
 import cc.wecando.cft.util.IpUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -38,7 +45,9 @@ enum class TestRunState {
 
 data class SortConfig(val column: SortColumn, val direction: SortDirection)
 
-class TestViewModel : ViewModel() {
+class TestViewModel(
+    private val historyRepository: HistoryRepository
+) : ViewModel() {
 
     private val repository = SpeedTestRepository()
     private var testingJob: Job? = null
@@ -220,10 +229,15 @@ class TestViewModel : ViewModel() {
             }
         }
 
-        testingJob?.invokeOnCompletion {
-            if (_runState.value == TestRunState.RUNNING) {
+        testingJob?.invokeOnCompletion { throwable ->
+            if (throwable is kotlinx.coroutines.CancellationException) {
+                _runState.value = TestRunState.CANCELED
+            } else {
                 _runState.value = TestRunState.FINISHED
+                // Save results to history only on successful completion
+                saveResultsToHistory()
             }
+
             // Clean up any items that were not completed
             _results.update { currentResults ->
                 currentResults.mapValues { entry ->
@@ -237,8 +251,41 @@ class TestViewModel : ViewModel() {
         }
     }
 
+    private fun saveResultsToHistory() {
+        viewModelScope.launch {
+            val finalResults = _results.value.values.toList()
+            if (finalResults.isNotEmpty()) {
+                val testRun = TestRunEntity()
+                val resultEntities = finalResults.map { result ->
+                    TestResultEntity(
+                        ip = result.ip,
+                        respondTime = result.respondTime,
+                        packetLossRate = result.packetLossRate,
+                        downloadSpeed = result.downloadSpeed,
+                        region = result.region,
+                        latencyStatus = result.latencyStatus,
+                        speedStatus = result.speedStatus,
+                        runOwnerId = 0 // This will be overridden by the repository
+                    )
+                }
+                historyRepository.insertTestRun(testRun, resultEntities)
+            }
+        }
+    }
+
     fun stopTesting() {
-        _runState.value = TestRunState.CANCELED
         testingJob?.cancel()
+    }
+}
+
+class TestViewModelFactory(
+    private val historyRepository: HistoryRepository
+) : ViewModelProvider.Factory {
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        if (modelClass.isAssignableFrom(TestViewModel::class.java)) {
+            @Suppress("UNCHECKED_CAST")
+            return TestViewModel(historyRepository) as T
+        }
+        throw IllegalArgumentException("Unknown ViewModel class")
     }
 }
